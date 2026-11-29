@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -93,6 +94,12 @@ func Load(path string) (*File, error) {
 	var f File
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
+	// UseNumber keeps every JSON number in Input and Override as a
+	// json.Number rather than a float64. valid_until_ledger is a ledger
+	// sequence, and the repository forbids floating point for exactly this
+	// reason: it must round-trip as an exact integer. ledgerInput below is
+	// the only reader of it.
+	dec.UseNumber()
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("conformance: decoding %q: %w", path, err)
 	}
@@ -205,7 +212,7 @@ func resolveInputs(c Case, vectorsDir string) (map[string]any, error) {
 			return nil, err
 		}
 		inputs["entry_xdr_b64"] = v.UnsignedEntryXDR
-		inputs["valid_until_ledger"] = float64(v.ValidUntilLedger)
+		inputs["valid_until_ledger"] = v.ValidUntilLedger
 		inputs["network_passphrase"] = v.NetworkPassphrase
 		inputs["preimage_xdr_b64"] = v.PreimageXDR
 		if len(v.Steps) > 0 {
@@ -225,6 +232,26 @@ func resolveInputs(c Case, vectorsDir string) (map[string]any, error) {
 	return inputs, nil
 }
 
+// ledgerInput reads valid_until_ledger out of a case's inputs as the exact
+// uint32 ledger sequence it is. A vector-derived case stores a uint32; a case
+// that supplies the value in JSON gets a json.Number, because Load sets
+// UseNumber. Anything unparseable or out of uint32 range reads as 0, which
+// every caller already treats as an invalid expiration and refuses.
+func ledgerInput(inputs map[string]any) uint32 {
+	switch v := inputs["valid_until_ledger"].(type) {
+	case uint32:
+		return v
+	case json.Number:
+		n, err := strconv.ParseUint(v.String(), 10, 32)
+		if err != nil {
+			return 0
+		}
+		return uint32(n)
+	default:
+		return 0
+	}
+}
+
 // seedForLabel derives the deterministic ed25519 seed each signer_label in
 // the golden vectors signs with. The derivation is SHA-256(label); the
 // vectors were generated this way, and the signing step in each vector uses
@@ -240,7 +267,7 @@ func seedForLabel(label string) ([32]byte, error) {
 // runPreimage performs the preimage op and returns the Result row.
 func runPreimage(id string, inputs map[string]any) Result {
 	entryB64, _ := inputs["entry_xdr_b64"].(string)
-	validUntil, _ := inputs["valid_until_ledger"].(float64)
+	validUntil := ledgerInput(inputs)
 	passphrase, _ := inputs["network_passphrase"].(string)
 
 	entry, err := decodeEntry(entryB64)
@@ -295,7 +322,7 @@ func runPayload(id string, inputs map[string]any) Result {
 // row.
 func runAuthorize(id string, inputs map[string]any) Result {
 	entryB64, _ := inputs["entry_xdr_b64"].(string)
-	validUntil, _ := inputs["valid_until_ledger"].(float64)
+	validUntil := ledgerInput(inputs)
 	passphrase, _ := inputs["network_passphrase"].(string)
 	seedHex, _ := inputs["seed_hex"].(string)
 	forAddress, _ := inputs["for_address"].(string)
